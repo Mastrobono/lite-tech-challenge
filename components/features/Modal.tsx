@@ -34,6 +34,57 @@ const mockUploadImageLocal = async (file: File): Promise<File> => {
   return file;
 };
 
+// Hard ceiling for a submit attempt. Render's free tier cold-starts in ~50s, so
+// this is generous on purpose: it exists to guarantee the form always comes
+// back, not to cut off a slow-but-healthy request.
+const SUBMIT_TIMEOUT_MS = 60000;
+
+const TIMEOUT_SENTINEL = "__submit_timeout__";
+
+/** Rejects with TIMEOUT_SENTINEL if `promise` hasn't settled within `ms`. */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(TIMEOUT_SENTINEL)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
+/**
+ * Turn whatever the API layer threw into something a reader can act on.
+ * Raw messages like "Internal server error" tell the user nothing about
+ * whether their post was saved or whether retrying is worth it.
+ */
+function toReadableError(error: unknown): string {
+  const message = error instanceof Error ? error.message : "";
+  const status = (error as { status?: number } | null)?.status;
+
+  if (message === TIMEOUT_SENTINEL) {
+    return "The server took too long to respond. Your post wasn't saved — please try again.";
+  }
+  if (typeof status === "number" && status >= 500) {
+    return "The post service is temporarily unavailable, so your post wasn't saved. Please try again later.";
+  }
+  if (typeof status === "number" && status === 413) {
+    return "That image is too large. Please pick one under 5MB.";
+  }
+  if (typeof status === "number" && status >= 400) {
+    return message || "We couldn't accept that post. Please review the fields and try again.";
+  }
+  if (message.startsWith("Network error") || message.startsWith("Connection error")) {
+    return "We couldn't reach the server. Check your connection and try again.";
+  }
+  return message || "We couldn't publish your post. Please try again.";
+}
+
 const Modal = React.forwardRef<HTMLDivElement, ModalProps>(
   function Modal(
     {
@@ -55,6 +106,10 @@ const Modal = React.forwardRef<HTMLDivElement, ModalProps>(
     const [isSuccess, setIsSuccess] = useState(false);
     const [imageError, setImageError] = useState(false);
     const [submitError, setSubmitError] = useState<string | null>(null);
+    // Owned locally rather than derived from the mutation: React Query can leave
+    // a mutation parked in `pending` (e.g. a paused retry), and the form must
+    // still come back for the user either way.
+    const [isSubmitting, setIsSubmitting] = useState(false);
     const progressIntervalRef = useRef<NodeJS.Timeout | null>(null);
     
     // Use the createPost mutation hook
@@ -243,23 +298,23 @@ const Modal = React.forwardRef<HTMLDivElement, ModalProps>(
       
       // Clear errors if both are valid
       setImageError(false);
-      
+      setIsSubmitting(true);
+
       try {
-        await handleApiSubmit(data);
+        await withTimeout(handleApiSubmit(data), SUBMIT_TIMEOUT_MS);
         setIsSuccess(true);
         setSubmitError(null); // Clear any previous errors
       } catch (error) {
         console.error("❌ Modal Submit Error:", error);
-        const errorMessage = error instanceof Error ? error.message : "Failed to create post";
-        setSubmitError(errorMessage);
-        
-        // Log full error details for debugging
-        if (error instanceof Error) {
-          console.error("Error details:", {
-            message: error.message,
-            stack: error.stack,
-          });
-        }
+        setSubmitError(toReadableError(error));
+
+        // Drop the failed attempt so the next Confirm starts from a clean
+        // mutation instead of inheriting a stuck or paused one.
+        createPostMutation.reset();
+      } finally {
+        // Always release the form: the user keeps their title and image and can
+        // retry, close, or change the file.
+        setIsSubmitting(false);
       }
     };
 
@@ -324,7 +379,6 @@ const Modal = React.forwardRef<HTMLDivElement, ModalProps>(
     };
 
     const showLoaderBar = localUploadStatus === "loading" || localUploadStatus === "success" || localUploadStatus === "failure";
-    const isSubmitting = createPostMutation.isPending;
 
     return (
       <div
@@ -405,7 +459,11 @@ const Modal = React.forwardRef<HTMLDivElement, ModalProps>(
 
                 {/* Error message for API submission */}
                 {submitError && (
-                  <div className="text-xs-label text-status-fail text-center">
+                  <div
+                    role="alert"
+                    aria-live="polite"
+                    className="text-xs-label text-status-fail text-center"
+                  >
                     {submitError}
                   </div>
                 )}
