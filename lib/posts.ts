@@ -166,6 +166,9 @@ export async function getMostViewedPosts(): Promise<MostViewedPost[]> {
   return response.data.map(mapApiPostToMostViewedPost);
 }
 
+/** Deadline for optional server-side calls to the write API (free tier, sleeps). */
+const SSG_FETCH_TIMEOUT_MS = 8000;
+
 /**
  * Fetch related posts from NestJS backend (for server-side)
  * Returns posts with IDs that will be used with "related-" prefix
@@ -181,9 +184,14 @@ export async function getRelatedPostsForSSG(): Promise<{ id: number }[]> {
         : `${envUrl}/api`;
     
     const url = `${API_BASE_URL}/posts/related`;
-    
+
+    // This backend sleeps on its free tier and can take minutes to wake. Without
+    // a deadline, a build or an ISR revalidation blocks on it and the whole page
+    // stalls — for a list of ids that is entirely optional. Give up quickly and
+    // let the client fill these in.
     const response = await fetch(url, {
       method: "GET",
+      signal: AbortSignal.timeout(SSG_FETCH_TIMEOUT_MS),
       next: { revalidate: 3600 }, // Revalidate every hour (compatible with SSG)
     });
 
@@ -213,9 +221,11 @@ export async function getRelatedPostById(id: number): Promise<RelatedPost> {
       : `${envUrl}/api`;
   
   const url = `${API_BASE_URL}/posts/related/${id}`;
-  
+
+  // Same deadline as above: never let a sleeping backend hold a render open.
   const response = await fetch(url, {
     method: "GET",
+    signal: AbortSignal.timeout(SSG_FETCH_TIMEOUT_MS),
     next: { revalidate: 3600 }, // Revalidate every hour (compatible with SSG)
   });
 

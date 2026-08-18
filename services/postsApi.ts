@@ -4,6 +4,8 @@
  * Production: https://litebox-challenge-webservice.onrender.com/api
  */
 
+import { getLocalPosts, saveLocalPost, toThumbnailDataUrl } from "@/lib/demoPosts";
+
 // Ensure API_BASE_URL always ends with /api
 const getApiBaseUrl = () => {
   const envUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api";
@@ -27,6 +29,8 @@ export interface RelatedPost {
 export interface CreatePostResponse {
   message: string;
   post: RelatedPost;
+  /** True when the backend was unreachable and the post was kept in-browser. */
+  isLocal?: boolean;
 }
 
 export interface CreatePostData {
@@ -36,9 +40,44 @@ export interface CreatePostData {
 }
 
 /**
- * Create a new post
+ * How long to wait on the write API before falling back to local storage.
+ * The backend runs on a free tier that sleeps after 15 minutes and can take
+ * well over a minute to wake — far longer than anyone will wait on a form.
+ */
+const WRITE_TIMEOUT_MS = 6000;
+
+/** Same idea for reads, which only enrich the list and must never block it. */
+const READ_TIMEOUT_MS = 2500;
+
+function withAbort(ms: number): { signal: AbortSignal; done: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  return { signal: controller.signal, done: () => clearTimeout(timer) };
+}
+
+/**
+ * Create a post, preferring the real backend and falling back to the visitor's
+ * own browser when it is unreachable. `post.isLocal` says which happened, so
+ * the UI can be honest about it.
  */
 export async function createPost(data: CreatePostData): Promise<CreatePostResponse> {
+  try {
+    return await createPostOnServer(data);
+  } catch (error) {
+    // Validation problems are the user's to fix — do not paper over them by
+    // saving locally. Only unavailability falls back.
+    const status = (error as { status?: number } | null)?.status;
+    if (typeof status === "number" && status >= 400 && status < 500) {
+      throw error;
+    }
+
+    const imageUrl = await toThumbnailDataUrl(data.image);
+    const post = saveLocalPost({ title: data.title, topic: data.topic, imageUrl });
+    return { message: "Post saved in this browser", post, isLocal: true };
+  }
+}
+
+async function createPostOnServer(data: CreatePostData): Promise<CreatePostResponse> {
   const formData = new FormData();
   formData.append("title", data.title);
   if (data.topic) {
@@ -47,11 +86,13 @@ export async function createPost(data: CreatePostData): Promise<CreatePostRespon
   formData.append("image", data.image);
 
   const url = `${API_BASE_URL}/posts/related`;
+  const { signal, done } = withAbort(WRITE_TIMEOUT_MS);
 
   try {
     const response = await fetch(url, {
       method: "POST",
       body: formData,
+      signal,
     });
 
     if (!response.ok) {
@@ -98,28 +139,49 @@ export async function createPost(data: CreatePostData): Promise<CreatePostRespon
     return result;
   } catch (error) {
     console.error("❌ Request Failed:", error);
-    
+
     // Handle CORS and network errors specifically
     if (error instanceof TypeError && error.message === "Failed to fetch") {
       throw new Error("Network error: Unable to reach the server. Please check your connection and ensure CORS is configured on the backend.");
     }
-    
+
     // Re-throw with more context if it's not already an Error
     if (error instanceof Error) {
       throw error;
     }
     throw new Error(`Connection error: ${String(error)}`);
+  } finally {
+    done();
   }
 }
 
 /**
- * Get related posts (last 3 posts)
+ * Get the latest posts: whatever the backend returns, with any posts this
+ * visitor created locally layered on top. A sleeping backend costs the list
+ * nothing — it just shows the local ones.
  */
 export async function getRelatedPosts(): Promise<RelatedPost[]> {
+  const local = getLocalPosts();
+
+  let remote: RelatedPost[] = [];
+  try {
+    remote = await getRelatedPostsFromServer();
+  } catch {
+    // Reads are best-effort: the local posts are still worth showing.
+    remote = [];
+  }
+
+  const merged = [...local, ...remote.filter((r) => !local.some((l) => l.id === r.id))];
+  return merged.slice(0, 3);
+}
+
+async function getRelatedPostsFromServer(): Promise<RelatedPost[]> {
   const url = `${API_BASE_URL}/posts/related`;
+  const { signal, done } = withAbort(READ_TIMEOUT_MS);
 
   try {
     const response = await fetch(url, {
+      signal,
       method: "GET",
       // For client-side fetching, let React Query handle caching
       // Using default cache to allow browser and React Query to optimize
@@ -181,6 +243,8 @@ export async function getRelatedPosts(): Promise<RelatedPost[]> {
       throw error;
     }
     throw new Error(`Connection error: ${String(error)}`);
+  } finally {
+    done();
   }
 }
 

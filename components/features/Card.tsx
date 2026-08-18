@@ -117,6 +117,9 @@ const Card = React.forwardRef<HTMLDivElement, CardProps>(
           <Image
             src={imageSrc}
             alt={imageAlt}
+            // Locally created posts carry their thumbnail as a data URL, which
+            // the image optimizer cannot fetch or cache.
+            unoptimized={imageSrc.startsWith("data:")}
             fill
             className={clsx(
               "object-cover md:min-h-0",

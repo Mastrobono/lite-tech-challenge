@@ -9,6 +9,7 @@ import InputFile from "../ui/InputFile";
 import LoaderBar from "../ui/LoaderBar";
 import Button from "../ui/Button";
 import { useCreatePost } from "@/hooks/useRelatedPosts";
+import type { CreatePostResponse } from "@/services/postsApi";
 
 export interface ModalFormData {
   title: string;
@@ -110,6 +111,7 @@ const Modal = React.forwardRef<HTMLDivElement, ModalProps>(
     // a mutation parked in `pending` (e.g. a paused retry), and the form must
     // still come back for the user either way.
     const [isSubmitting, setIsSubmitting] = useState(false);
+    const [savedLocally, setSavedLocally] = useState(false);
     const progressIntervalRef = useRef<NodeJS.Timeout | null>(null);
     
     // Use the createPost mutation hook
@@ -301,7 +303,12 @@ const Modal = React.forwardRef<HTMLDivElement, ModalProps>(
       setIsSubmitting(true);
 
       try {
-        await withTimeout(handleApiSubmit(data), SUBMIT_TIMEOUT_MS);
+        const result = await withTimeout(handleApiSubmit(data), SUBMIT_TIMEOUT_MS);
+        // Say plainly where the post ended up. The write API sleeps on its free
+        // tier, and in that case the post lives in this browser only.
+        setSavedLocally(
+          !!(result && typeof result === "object" && (result as CreatePostResponse).isLocal)
+        );
         setIsSuccess(true);
         setSubmitError(null); // Clear any previous errors
       } catch (error) {
@@ -327,6 +334,7 @@ const Modal = React.forwardRef<HTMLDivElement, ModalProps>(
       setTimeout(() => {
         reset();
         setIsSuccess(false);
+        setSavedLocally(false);
         setLocalUploadProgress(0);
         setLocalUploadStatus("idle");
         setUploadedFile(null);
@@ -428,6 +436,15 @@ const Modal = React.forwardRef<HTMLDivElement, ModalProps>(
             {!isSuccess && (
               <p className="text-b-modal text-center text-neutral-dark-gray">
                 {subheadline}
+              </p>
+            )}
+
+            {/* Be upfront when the post did not reach the server */}
+            {isSuccess && savedLocally && (
+              <p className="text-b-modal text-center text-neutral-dark-gray">
+                The demo backend is asleep right now, so your post is saved in
+                this browser only — it will show up in Related Posts as if it
+                were live.
               </p>
             )}
           </div>

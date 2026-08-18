@@ -2,6 +2,7 @@
 
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { getRelatedPosts, createPost, CreatePostData, RelatedPost } from "@/services/postsApi";
+import { getLocalPosts } from "@/lib/demoPosts";
 
 /**
  * Hook to fetch related posts using React Query
@@ -30,10 +31,14 @@ export function useRelatedPosts() {
 export function useRelatedPostById(id: number): RelatedPost | undefined {
   const queryClient = useQueryClient();
   const relatedPosts = queryClient.getQueryData<RelatedPost[]>(["relatedPosts"]);
-  
-  if (!relatedPosts) return undefined;
-  
-  return relatedPosts.find((post) => post.id === id);
+
+  const cached = relatedPosts?.find((post) => post.id === id);
+  if (cached) return cached;
+
+  // Landing straight on a post this visitor created means the query cache is
+  // still empty and the server never had the post to begin with. Read it back
+  // from the browser so the page renders instead of loading forever.
+  return getLocalPosts().find((post) => post.id === id);
 }
 
 /**
